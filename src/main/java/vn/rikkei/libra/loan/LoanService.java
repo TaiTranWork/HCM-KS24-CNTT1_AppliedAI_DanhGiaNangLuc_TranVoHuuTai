@@ -1,11 +1,13 @@
 package vn.rikkei.libra.loan;
 
 import java.time.LocalDate;
+import java.util.List;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import vn.rikkei.libra.book.Book;
 import vn.rikkei.libra.book.BookRepository;
+import vn.rikkei.libra.common.BadRequestException;
 import vn.rikkei.libra.common.BusinessException;
 import vn.rikkei.libra.common.ResourceNotFoundException;
 
@@ -15,6 +17,9 @@ public class LoanService {
 
     /** Mỗi lượt mượn được giữ sách 14 ngày. */
     public static final int LOAN_DAYS = 14;
+    /** Mỗi lần gia hạn cộng thêm 7 ngày, tối đa 2 lần. */
+    public static final int RENEW_DAYS = 7;
+    public static final int MAX_RENEW_COUNT = 2;
 
     private final LoanRepository loanRepository;
     private final BookRepository bookRepository;
@@ -50,5 +55,45 @@ public class LoanService {
         Book book = loan.getBook();
         book.setAvailableCopies(book.getAvailableCopies() + 1);
         return LoanResponse.from(loan);
+    }
+
+    public LoanResponse renew(Long loanId) {
+        Loan loan = loanRepository.findById(loanId)
+                .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy lượt mượn id=" + loanId));
+        if (loan.getReturnedAt() != null) {
+            throw new BusinessException(HttpStatus.CONFLICT, "ALREADY_RETURNED", "Lượt mượn này đã trả sách");
+        }
+        if (loan.getDueDate().isBefore(LocalDate.now())) {
+            throw new BusinessException(HttpStatus.CONFLICT, "OVERDUE", "Lượt mượn đã quá hạn");
+        }
+        int currentRenewCount = loan.getRenewCount() == null ? 0 : loan.getRenewCount();
+        if (currentRenewCount >= MAX_RENEW_COUNT) {
+            throw new BusinessException(HttpStatus.CONFLICT, "RENEW_LIMIT", "Đã đạt giới hạn gia hạn");
+        }
+        loan.setDueDate(loan.getDueDate().plusDays(RENEW_DAYS));
+        loan.setRenewCount(currentRenewCount + 1);
+        return LoanResponse.from(loan);
+    }
+
+    @Transactional(readOnly = true)
+    public List<ReaderLoanResponse> getReaderLoans(String email, String status) {
+        ReaderLoanResponse.Status filterStatus = parseStatus(status);
+        String normalizedEmail = email.trim().toLowerCase();
+        LocalDate today = LocalDate.now();
+        return loanRepository.findByReaderEmailOrderByDueDateAscIdAsc(normalizedEmail).stream()
+                .map(loan -> ReaderLoanResponse.from(loan, today))
+                .filter(res -> filterStatus == null || res.status().equals(filterStatus.name()))
+                .toList();
+    }
+
+    private ReaderLoanResponse.Status parseStatus(String status) {
+        if (status == null || status.isBlank()) {
+            return null;
+        }
+        try {
+            return ReaderLoanResponse.Status.valueOf(status.trim().toUpperCase());
+        } catch (IllegalArgumentException ex) {
+            throw new BadRequestException("status phải là một trong: RETURNED, OVERDUE, ACTIVE");
+        }
     }
 }
